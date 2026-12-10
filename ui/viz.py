@@ -24,11 +24,16 @@ PATCH_INPUTS = [
     ("ic1", "IC 1"), ("ic2", "IC 2"), ("ic3", "IC 3"), ("mean", "Mean"),
 ]
 PATCH_OUTPUTS = [
-    ("frequency", "Frequency"), ("amplitude", "Amplitude"),
-    ("grainSize", "Grain size"), ("grainDensity", "Grain density"),
-    ("filterCutoff", "Filter cutoff"), ("azimuth", "Azimuth"),
-    ("elevation", "Elevation"), ("distance", "Distance"),
-    ("reverb", "Reverb send"),
+    ("brightness", "brightness"),
+    ("noise", "noise"),
+    ("register", "register"),
+    ("note", "note"),
+    ("grainDur", "grainDur"),
+    ("density", "density"),
+    ("detune", "detune"),
+    ("amp", "amp"),
+    ("jitter", "jitter"),
+    ("lock", "lock"),
 ]
 
 
@@ -121,7 +126,8 @@ class Viz:
         self.patch_values = {}  # latest normalized values for routed outputs
         self.patch_file = Path(__file__).with_name("brainwav_patch.json")
         self.patch_message = "Click a cell to assign an input"
-        self.patch_grid = pygame.Rect(1515, 195, 344, 9 * 49)
+        self.patch_row_height = 44
+        self.patch_grid = pygame.Rect(1515, 195, 344, len(PATCH_OUTPUTS) * self.patch_row_height)
         self.patch_cell_width = self.patch_grid.width / len(PATCH_INPUTS)
         self.nodes = []
         # Deterministic illustrative positions, arranged throughout an ellipsoid.
@@ -418,7 +424,7 @@ class Viz:
         x, y = point
         if self.patch_grid.collidepoint(point):
             column = min(len(PATCH_INPUTS) - 1, int((x - self.patch_grid.x) / self.patch_cell_width))
-            row = min(len(PATCH_OUTPUTS) - 1, int((y - self.patch_grid.y) / 49))
+            row = min(len(PATCH_OUTPUTS) - 1, int((y - self.patch_grid.y) / self.patch_row_height))
             output, input_id = PATCH_OUTPUTS[row][0], PATCH_INPUTS[column][0]
             if self.patch_routes.get(output) == input_id:
                 del self.patch_routes[output]
@@ -448,8 +454,7 @@ class Viz:
     def mapped_audio_values(self, pos, row, time_axis):
         """Return normalized 0..1 values for the currently assigned outputs.
 
-        This is a routing interface, not an OSC sender. Connect the returned
-        dictionary to the SuperCollider OSC transport.
+        The returned dictionary is transmitted by send_patch_osc().
         """
         def bipolar(value):
             return max(0.0, min(1.0, (float(value) + 1.0) / 2.0))
@@ -492,7 +497,7 @@ class Viz:
             address = f"/{synth_id}/{parameter}"
             try:
                 # Resend periodically even when unchanged, to refresh receiver state.
-                self.supercollider.send_message(address, value)
+                self.supercollider.send_message(address, max(0.0, min(1.0, float(value))))
                 self._last_osc[address] = value
             except (OSError, ValueError, AttributeError) as exc:
                 self.patch_message = f"SuperCollider OSC error: {exc}"
@@ -512,11 +517,11 @@ class Viz:
             text = self.small.render(name, True, (159, 199, 244) if column < 4 else (244, 178, 121))
             self.screen.blit(text, (x - text.get_width() // 2, 171))
         for index, (output, name) in enumerate(PATCH_OUTPUTS):
-            y = self.patch_grid.y + index * 49
+            y = self.patch_grid.y + index * self.patch_row_height
             self.label(name, 1423, y + 15)
             for column, (source, _) in enumerate(PATCH_INPUTS):
                 rect = pygame.Rect(round(self.patch_grid.x + column * self.patch_cell_width) + 3,
-                                   y + 4, round(self.patch_cell_width) - 6, 40)
+                                   y + 4, round(self.patch_cell_width) - 6, self.patch_row_height - 9)
                 active = self.patch_routes.get(output) == source
                 color = (59, 116, 178) if column < 4 else (168, 96, 49)
                 pygame.draw.rect(self.screen, color if active else (28, 39, 56), rect, border_radius=4)
