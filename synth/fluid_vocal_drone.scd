@@ -29,6 +29,7 @@
 
  s.options.numBuffers = 2048;
  s.options.memSize = 2 ** 16;
+ s.options.numOutputBusChannels = 53;
  s.boot;
 
 )
@@ -71,6 +72,8 @@ PathName(~sample_dir).folders.do { |singer|
 ~minConf = 0.5;    // pitch confidence threshold
 ~hop     = 512;    // analysis hop (samples)
 ~k       = 4;      // number of neighbours (defined here, outside the async fork)
+~dsPath  = "~/drone_ds.json".standardizePath;
+~lookupDSPath = "~/drone_lookup.json".standardizePath;
 
 // fail loudly instead of silently hanging
 if(s.serverRunning.not) { Error("Server not running - evaluate step 0 first").throw };
@@ -78,17 +81,7 @@ if(~files.isNil or: { ~files.isEmpty }) { Error("No files - check ~sample_dir an
 "step 2: starting with % files".format(~files.size).postln;
 
 fork {
-	var shapeBuf = Buffer(s), pitchBuf = Buffer(s);
-	var cond = Condition.new;
-	var points = Dictionary.new, lookup = Dictionary.new;
-	// race-safe wait for async language-side callbacks
-	var fetch = { |b| var out; cond.test = false;
-		b.loadToFloatArray(action: { |a| out = a; cond.test = true; cond.signal });
-		cond.wait; out };
-
 	"loading buffers ...".postln;
-	// load in small batches: firing 270 async reads at once over UDP can drop
-	// messages (incl. the /sync reply) and leave the routine waiting forever
 	~bufs = ~files.collect { |f, i|
 		var b = Buffer.readChannel(s, f.path, channels: [0]);
 		if(i % 10 == 9) { s.sync; "  % / % loaded".format(i + 1, ~files.size).postln };
@@ -98,68 +91,101 @@ fork {
 	"% buffers loaded, first: % frames @ % Hz".format(
 		~bufs.size, ~bufs[0].numFrames, ~bufs[0].sampleRate).postln;
 
-	~bufs.do { |buf, fi|
-		var f = ~files[fi], sh, pc, nFr, segLen, segHop, start, stop;
-		var verbose = fi < 2;   // detailed posts for the first files only
-
-		if(verbose) { "file %: spectral shape".format(fi).postln };
-		FluidBufSpectralShape.processBlocking(s, buf, features: shapeBuf,
-			select: [\centroid, \flatness], unit: 1,       // centroid in MIDI
-			windowSize: 2048, hopSize: ~hop);
-		s.sync;
-		if(verbose) { "file %: pitch".format(fi).postln };
-		FluidBufPitch.processBlocking(s, buf, features: pitchBuf,
-			select: [\pitch, \confidence], unit: 1,        // pitch in MIDI
-			windowSize: 2048, hopSize: ~hop);
-		s.sync;
-
-		if(verbose) { "file %: fetching features".format(fi).postln };
-		sh = fetch.(shapeBuf).clump(2);
-		pc = fetch.(pitchBuf).clump(2);
-		if(verbose) { "file %: % shape frames, % pitch frames".format(fi, sh.size, pc.size).postln };
-
-		nFr    = min(sh.size, pc.size);
-		segLen = (~segDur * buf.sampleRate / ~hop).round.asInteger;
-		segHop = (~segHop * buf.sampleRate / ~hop).round.asInteger.max(1);
-		start  = (nFr * ~trim).asInteger;
-		stop   = (nFr * (1 - ~trim)).asInteger - segLen;
-
-		forBy(start, stop, segHop) { |i|
-			var shs  = sh[i .. i + segLen - 1];
-			var good = pc[i .. i + segLen - 1].select { |p| p[1] > ~minConf };
-			if(good.size > (segLen / 2)) {
-				var id = "%-%-%-%-%".format(f.singer, f.vowel, f.reg, f.qual, i);
-				var p  = good.collect(_[0]).median;
-				points[id] = [p, shs.collect(_[0]).median, shs.collect(_[1]).median];
-				// what the synth needs back: which buffer, where (samples), its pitch
-				lookup[id] = [buf.bufnum, (i + (segLen / 2)) * ~hop, p];
-			};
-		};
-		if(fi % 20 == 0) { "analysed % / %".format(fi, ~bufs.size).postln };
-	};
-
 	~ds       = FluidDataSet(s);
 	~dsNorm   = FluidDataSet(s);
 	~lookupDS = FluidDataSet(s);
-	~ds.load(Dictionary["cols" -> 3, "data" -> points]);
-	~lookupDS.load(Dictionary["cols" -> 3, "data" -> lookup]);
-	s.sync;
 
-	~norm = FluidNormalize(s);            // try FluidRobustScale if outliers squash the range
-	~norm.fitTransform(~ds, ~dsNorm);
-	s.sync;
+	if(File.exists(~dsPath) and: { File.exists(~lookupDSPath) }) {
+		~ds.read(~dsPath);
+		~lookupDS.read(~lookupDSPath);
+		s.sync;
 
-	~tree = FluidKDTree(s, numNeighbours: ~k);
-	~tree.fit(~dsNorm);
-	s.sync;
+		~norm = FluidNormalize(s);
+		~norm.fitTransform(~ds, ~dsNorm);
+		s.sync;
 
-	"done: % segments".format(points.size).postln;
-	~dsNorm.print;
+		~tree = FluidKDTree(s, numNeighbours: ~k);
+		~tree.fit(~dsNorm);
+		s.sync;
+
+		"loaded cached analysis: %".format(~dsPath).postln;
+		~dsNorm.print;
+	} {
+		var shapeBuf = Buffer(s), pitchBuf = Buffer(s);
+		var cond = Condition.new;
+		var points = Dictionary.new, lookup = Dictionary.new;
+		var fetch = { |b| var out; cond.test = false;
+			b.loadToFloatArray(action: { |a| out = a; cond.test = true; cond.signal });
+			cond.wait; out };
+
+		~bufs.do { |buf, fi|
+			var f = ~files[fi], sh, pc, nFr, segLen, segHop, start, stop;
+			var verbose = fi < 2;
+
+			if(verbose) { "file %: spectral shape".format(fi).postln };
+			FluidBufSpectralShape.processBlocking(s, buf, features: shapeBuf,
+				select: [\centroid, \flatness], unit: 1,
+				windowSize: 2048, hopSize: ~hop);
+			s.sync;
+			if(verbose) { "file %: pitch".format(fi).postln };
+			FluidBufPitch.processBlocking(s, buf, features: pitchBuf,
+				select: [\pitch, \confidence], unit: 1,
+				windowSize: 2048, hopSize: ~hop);
+			s.sync;
+
+			sh = fetch.(shapeBuf).clump(2);
+			pc = fetch.(pitchBuf).clump(2);
+			nFr = min(sh.size, pc.size);
+			segLen = (~segDur * buf.sampleRate / ~hop).round.asInteger;
+			segHop = (~segHop * buf.sampleRate / ~hop).round.asInteger.max(1);
+			start = (nFr * ~trim).asInteger;
+			stop = (nFr * (1 - ~trim)).asInteger - segLen;
+
+			forBy(start, stop, segHop) { |i|
+				var shs = sh[i .. i + segLen - 1];
+				var good = pc[i .. i + segLen - 1].select { |p| p[1] > ~minConf };
+				if(good.size > (segLen / 2)) {
+					var id = "%-%-%-%-%".format(f.singer, f.vowel, f.reg, f.qual, i);
+					var p = good.collect(_[0]).median;
+					points[id] = [p, shs.collect(_[0]).median, shs.collect(_[1]).median];
+					lookup[id] = [buf.bufnum, (i + (segLen / 2)) * ~hop, p];
+				};
+			};
+			if(fi % 20 == 0) { "analysed % / %".format(fi, ~bufs.size).postln };
+		};
+
+		~ds.load(Dictionary["cols" -> 3, "data" -> points]);
+		~lookupDS.load(Dictionary["cols" -> 3, "data" -> lookup]);
+		s.sync;
+
+		~norm = FluidNormalize(s);
+		~norm.fitTransform(~ds, ~dsNorm);
+		s.sync;
+
+		~tree = FluidKDTree(s, numNeighbours: ~k);
+		~tree.fit(~dsNorm);
+		s.sync;
+
+		~ds.write(~dsPath);
+		~lookupDS.write(~lookupDSPath);
+		s.sync;
+
+		"done: % segments; cached analysis to % and %".format(
+			points.size, ~dsPath, ~lookupDSPath).postln;
+		~dsNorm.print;
+	};
 };
 )
 
-// optional: save so you can skip step 2 next time (buffers still need loading)
-// ~ds.write("~/drone_ds.json".standardizePath); ~lookupDS.write("~/drone_lookup.json".standardizePath);
+// Re-save the caches after rebuilding them manually:
+~saveDroneCache = {
+	fork {
+		~ds.write(~dsPath);
+		~lookupDS.write(~lookupDSPath);
+		s.sync;
+		"saved analysis caches".postln;
+	};
+};
 
 
 // ---------------------------------------------------------------------
@@ -190,8 +216,8 @@ SynthDef(\fluidDrone, { |out = 0, amp = 0.4,
 		var rate = ((note - p) * lock).midiratio
 		         * LFNoise1.kr(0.2).range(detune.neg, detune).midiratio;
 		var centre = (pos / BufSampleRate.kr(buf)) + TRand.kr(jitter.neg, jitter, trig);
-		TGrains.ar(2, trig, buf, rate, centre, grainDur,
-			TRand.kr(-0.8, 0.8, trig), 1 / (j + 1), 4);   // nearer neighbours louder
+		TGrains.ar(1, trig, buf, rate, centre, grainDur,
+			0, 1 / (j + 1), 4);   // mono output, same smoother grain envelope
 	}.sum;
 
 	sig = LeakDC.ar(sig) * amp;
@@ -201,51 +227,59 @@ SynthDef(\fluidDrone, { |out = 0, amp = 0.4,
 
 
 // ---------------------------------------------------------------------
-// 4. Play + simple controller
+// 4. 53-instance OSC controller
 // ---------------------------------------------------------------------
+// OSC: /<id 1-53>/<parameter> <normalized 0-1>
+// Output channels: id 1 -> bus 0, id 53 -> bus 52.
 (
-~drone = Synth(\fluidDrone);
+if(s.serverRunning.not) {
+	Error("Server not running - evaluate step 0 first").throw;
+};
 
-w = Window("fluid drone", Rect(100, 100, 360, 320)).front;
-StaticText(w, Rect(10, 290, 280, 20)).string_("x: brightness    y: noisiness");
-StaticText(w, Rect(300, 290, 60, 20)).string_("register");
-Slider2D(w, Rect(10, 10, 280, 280)).x_(0.5).y_(0.2)
-	.action_({ |v| ~drone.set(\x, v.x, \y, v.y) });
-Slider(w, Rect(305, 10, 40, 280)).value_(0.5)
-	.action_({ |v| ~drone.set(\z, v.value) });
-w.onClose = { ~drone.free };
-)
+fork {
+	if(~drones.notNil) { ~drones.do(_.free) };
 
-// other knobs
-~drone.set(\note, 122);          // drone fundamental
-~drone.set(\lock, 1);           // 0 = keep the singers' own pitches (more chorus / beating)
-~drone.set(\grainDur, 0.2, \density, 100);
+	~drones = Array.fill(2, { |i|
+		Synth(\fluidDrone, [\out, i, \amp, 0.4, \x, 0.5, \y, 0.2, \z, 0.5])
+	});
 
+	~paramRoutes = Dictionary.newFrom([
+	\brightness, [\x, nil, \normalized],
+	\noise,      [\y, nil, \normalized],
+	\noisiness,  [\y, nil, \normalized],
+	\register,   [\z, nil, \normalized],
+	\x,          [\x, nil, \normalized],
+	\y,          [\y, nil, \normalized],
+	\z,          [\z, nil, \normalized],
+	\note,       [\note, ControlSpec(24, 127, \lin), \normalized],
+	\grainDur,   [\grainDur, ControlSpec(0.02, 2, \exp), \normalized],
+	\density,    [\density, ControlSpec(1, 200, \exp), \normalized],
+	\detune,     [\detune, ControlSpec(0, 1, \lin), \normalized],
+	\amp,        [\amp, ControlSpec(0, 1, \lin), \normalized],
+	\jitter,     [\jitter, ControlSpec(0, 0.5, \lin), \normalized],
+	\lock,       [\lock, nil, \lock]
+]);
 
+for(1, 53) { |id|
+	~paramRoutes.keysValuesDo { |address, route|
+		var synthParam = route[0];
+		var spec = route[1];
+		var kind = route[2];
+		var defName = ("drone_" ++ id ++ "_" ++ address).asSymbol;
 
+		OSCdef(defName, { |msg|
+			var normalized = msg[1].asFloat.clip(0, 1);
+			var value = switch(kind,
+				\lock, { normalized.round(1).asInteger },
+				{ if(spec.isNil) { normalized } { spec.map(normalized) } }
+			);
 
+			~drones[id - 1].set(synthParam, value);
+		}, "/%/%".format(id, address));
+	};
+};
 
-(
-var win = Window("drone params", Rect(480, 100, 420, 190)).front;
-win.addFlowLayout(10@10, 5@8);
-
-EZSlider(win, 400@24, "note", ControlSpec(24, 127, \lin, 0.1, 50),
-	{ |ez| ~drone.set(\note, ez.value) }, labelWidth: 70, numberWidth: 50);
-
-EZSlider(win, 400@24, "grainDur", ControlSpec(0.02, 2, \exp, 0, 0.45, "s"),
-	{ |ez| ~drone.set(\grainDur, ez.value) }, labelWidth: 70, numberWidth: 50);
-
-EZSlider(win, 400@24, "density", ControlSpec(1, 200, \exp, 0, 14, "Hz"),
-	{ |ez| ~drone.set(\density, ez.value) }, labelWidth: 70, numberWidth: 50);
-
-EZSlider(win, 400@24, "detune", ControlSpec(0, 1, \lin, 0, 0.08, "st"),
-	{ |ez| ~drone.set(\detune, ez.value) }, labelWidth: 70, numberWidth: 50);
-
-EZSlider(win, 400@24, "amp", ControlSpec(0, 1, \amp, 0, 0.4),
-	{ |ez| ~drone.set(\amp, ez.value) }, labelWidth: 70, numberWidth: 50);
-
-Button(win, 195@24)
-	.states_([["lock: OFF (own pitches)"], ["lock: ON (to note)", Color.black, Color.green(0.8)]])
-	.value_(1)
-	.action_({ |b| ~drone.set(\lock, b.value) });
+	"53 drone synths active on output buses 0-52".postln;
+	"OSC format: /<1-53>/<brightness|noise|register|note|grainDur|density|detune|amp|lock|jitter> <0-1>".postln;
+};
 )
